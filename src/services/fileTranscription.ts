@@ -70,6 +70,7 @@ export interface TranscriptionApiKeys {
   assemblyaiApiKey: string;
   microsoftSpeechApiKey?: string;
   microsoftSpeechEndpoint?: string;
+  openrouterApiKey: string;
   customTranscriptionApiKey?: string;
 }
 
@@ -94,6 +95,8 @@ export function getTranscriptionApiKey(provider: string, keys: TranscriptionApiK
     case "microsoft":
       // Unusable without the resource endpoint it belongs to.
       return keys.microsoftSpeechEndpoint?.trim() ? keys.microsoftSpeechApiKey || "" : "";
+    case "openrouter":
+      return keys.openrouterApiKey;
     case "custom":
       return keys.customTranscriptionApiKey || "";
     default:

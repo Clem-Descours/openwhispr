@@ -70,6 +70,7 @@ import {
   localModelRefusal,
 } from "../stores/policyRules";
 import { usePolicyStore } from "../stores/policyStore";
+import { runningPolicyCheck } from "../services/reasoningPolicy";
 import {
   getBatchTranscriptionModel,
   getCloudModel,
@@ -81,6 +82,7 @@ import {
 } from "../models/ModelRegistry";
 import { TINFOIL_PROXY_REQUIRED_ERROR } from "../services/transcriptionBaseUrl";
 import {
+  batchTranscriptionHttpError,
   byokFileSizeLimit,
   resolveByokModel,
   resolveTranscriptionRoute,
@@ -151,6 +153,7 @@ import {
 } from "../utils/dictionaryEchoFilter.js";
 import {
   dictionaryPromptLimit,
+  dictionaryReachesTranscriptionModel,
   formatDictionaryPrompt,
   joinDictionaryPromptTiers,
   PROMPT_HEAD_TERMS,
@@ -180,6 +183,7 @@ import {
   buildSelectionEditUserPrompt,
   buildLocalSelectionEditSystemPrompt,
   buildLocalSelectionEditUserPrompt,
+  createSelectionCompletionMarker,
   extractLocalSelectionEditReplacement,
   SELECTION_EDIT_RESPONSE_FORMAT,
   extractSelectionEditReplacement,
@@ -455,6 +459,9 @@ const isValidApiKey = (key, provider = "openai") => {
   const placeholder = PLACEHOLDER_KEYS[provider] || PLACEHOLDER_KEYS.openai;
   return key !== placeholder;
 };
+
+// Dictation won't wait out another model's answer: past this it goes in as spoken.
+const DICTATION_MODEL_BUSY_WAIT_MS = 2000;
 
 // Realtime providers expose no finalize handshake (unlike Deepgram/AssemblyAI/
 // Corti), so the transcript tail lands whenever it lands — wait, don't sleep.
@@ -2404,6 +2411,9 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
 
       result = {
         ...result,
+        // Every lane's recording names its capture, as OpenWhispr Cloud's
+        // already do, so its Insights row and its funnel fact share one id.
+        clientTranscriptionId: result?.clientTranscriptionId || crypto.randomUUID(),
         ...(metadata.analyticsOccurredAt
           ? { analyticsOccurredAt: metadata.analyticsOccurredAt }
           : {}),
@@ -2414,6 +2424,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
       // can't take the audio with it.
       await this._completeActivationCapture(pipeline.activationCapture, result);
       if (wasCancelled()) return;
+      this._recordDictationCompleted(result);
       pipeline.resultHandled = this.onTranscriptionComplete?.(result);
 
       if (result?.source === "openwhispr") {
@@ -2953,6 +2964,18 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         err.code = "API_KEY_MISSING";
         throw err;
       }
+    } else if (provider === "openrouter") {
+      apiKey = s.openrouterApiKey;
+      if (!apiKey?.trim()) {
+        apiKey = await window.electronAPI.getOpenrouterKey?.();
+      }
+      if (!apiKey?.trim()) {
+        const err = new Error(
+          "OpenRouter API key not found. Please set your API key in the Control Panel."
+        );
+        err.code = "API_KEY_MISSING";
+        throw err;
+      }
     } else {
       // Default to OpenAI
       // Prefer store value (user-entered via UI) over main process (.env)
@@ -2987,7 +3010,10 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
     const startTime = Date.now();
 
     try {
-      const result = await ReasoningService.processText(text, model, agentName, config);
+      const result = await ReasoningService.processText(text, model, agentName, {
+        ...config,
+        busyWaitMs: DICTATION_MODEL_BUSY_WAIT_MS,
+      });
 
       const processingTime = Date.now() - startTime;
 
@@ -3025,6 +3051,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         } = config;
         const result = await ReasoningService.processText(text, model, agentName, {
           ...textOnlyConfig,
+          busyWaitMs: DICTATION_MODEL_BUSY_WAIT_MS,
           systemPrompt: textOnlySystemPrompt ?? dictationAgentPrompt(getSettings(), agentName),
         });
         this._notifyScreenContextSkipped();
@@ -3169,34 +3196,53 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
       requireCompleteOutput: true,
     };
     const isLocalSelection = config?.provider === "local";
+    const isCloudScreenSelection =
+      config?.provider === "openwhispr" && Boolean(selectionConfig.screenContext);
+    const usesJsonResponse = isLocalSelection || isCloudScreenSelection;
     const toneSentence = toneStyle ? selectionEditToneSentence(toneStyle) : "";
     const withToneSentence = (prompt) =>
       toneSentence ? `${String(prompt ?? "").trim()}\n\n${toneSentence}` : prompt;
     let userPrompt;
     let completionMarker;
-    if (isLocalSelection) {
+    if (usesJsonResponse) {
       const settings = getSettings();
       selectionConfig.systemPrompt = buildLocalSelectionEditSystemPrompt({
-        customPrompt: (settings.customPrompts.dictationAgent || "").replace(
-          /\{\{agentName\}\}/g,
-          agentName?.trim() || "Assistant"
-        ),
-        dictionary: getLlmDictionaryWords(settings, { includeTriggers: true }),
-        toneSentence,
+        customPrompt: isLocalSelection
+          ? (settings.customPrompts.dictationAgent || "").replace(
+              /\{\{agentName\}\}/g,
+              agentName?.trim() || "Assistant"
+            )
+          : withToneSentence(config.systemPrompt),
+        dictionary: isLocalSelection
+          ? getLlmDictionaryWords(settings, { includeTriggers: true })
+          : [],
+        toneSentence: isLocalSelection ? toneSentence : "",
       });
-      selectionConfig.responseFormat = SELECTION_EDIT_RESPONSE_FORMAT;
-      selectionConfig.disableThinking = true;
-      const instruction = this.voiceAgentRequested
-        ? text
-        : stripAgentAddressPreservingFormatting(
-            text,
-            agentName,
-            wakeWordLanguage ?? resolveWakeWordLanguage(settings),
-            config?.snippets ?? settings.snippets
-          );
+      if (isLocalSelection) {
+        selectionConfig.responseFormat = SELECTION_EDIT_RESPONSE_FORMAT;
+        selectionConfig.disableThinking = true;
+      }
+      if (isCloudScreenSelection) {
+        // Retain the JSON contract when a rejected screenshot is retried;
+        // /reason can also return partial output for a non-length finish.
+        selectionConfig.textOnlySystemPrompt = buildLocalSelectionEditSystemPrompt({
+          customPrompt: withToneSentence(
+            config.textOnlySystemPrompt ?? dictationAgentPrompt(settings, agentName)
+          ),
+        });
+      }
+      const instruction =
+        !isLocalSelection || this.voiceAgentRequested
+          ? text
+          : stripAgentAddressPreservingFormatting(
+              text,
+              agentName,
+              wakeWordLanguage ?? resolveWakeWordLanguage(settings),
+              config?.snippets ?? settings.snippets
+            );
       userPrompt = buildLocalSelectionEditUserPrompt(instruction, capture.text);
     } else {
-      completionMarker = `__OPENWHISPR_SELECTION_COMPLETE_${crypto.randomUUID()}__`;
+      completionMarker = createSelectionCompletionMarker();
       selectionConfig.systemPrompt = buildSelectionEditSystemPrompt(
         withToneSentence(config?.systemPrompt),
         completionMarker
@@ -3221,7 +3267,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
       );
       if (wasCancelled()) return text;
       if (!isSelectionQuestionResponse(result, completionMarker)) {
-        const replacement = isLocalSelection
+        const replacement = usesJsonResponse
           ? extractLocalSelectionEditReplacement(result)
           : extractSelectionEditReplacement(result, completionMarker);
         this.pendingSelectionEdit = { sessionId: capture.sessionId };
@@ -4015,6 +4061,12 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
     return getSettings().customPrompts.cleanup || undefined;
   }
 
+  // A custom cleanup prompt takes no tone, as on the server, so only the
+  // built-in prompt depends on the app being dictated into.
+  cleanupTakesTone(settings) {
+    return settings.toneStyleEnabled && !this.getCustomPrompt();
+  }
+
   getKeyterms() {
     return getKeytermDictionaryWords(getSettings());
   }
@@ -4022,6 +4074,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
   async processWithOpenAIAPI(audioBlob, metadata = {}, wasCancelled = neverCancelled) {
     const timings = {};
     let requestController = null;
+    let unsubscribePolicy;
     const apiSettings = getSettings();
     const language = getBaseLanguageCode(this.getEffectiveSttLanguage(apiSettings));
     const allowLocalFallback = apiSettings.allowLocalFallback;
@@ -4058,7 +4111,26 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
       // real problem (a realtime-only provider, or its missing key), whereas the
       // key read blames the OpenAI key for a provider that never uses it.
       const route = managedResolution ? null : this.resolveBatchRoute(apiSettings, model);
+      requestController = new AbortController();
+      this._activeTranscriptionAbortController = requestController;
+      const selection = {
+        mode: managedResolution
+          ? "enterprise"
+          : route.provider === "self-hosted" || apiSettings.transcriptionMode === "self-hosted"
+            ? "self-hosted"
+            : "providers",
+        provider: managedResolution?.provider ?? route.provider,
+      };
+      // The recording is already made: only a settled denial stops it, not a
+      // verdict that is still loading, as a rotated token's is.
+      const stopIfDisallowed = runningPolicyCheck(() => {
+        if (!isTranscriptionSelectionAllowed(usePolicyStore.getState(), selection))
+          requestController.abort();
+      });
+      unsubscribePolicy = usePolicyStore.subscribe(stopIfDisallowed);
+      stopIfDisallowed();
       const apiKey = managedResolution ? null : await this.getAPIKey();
+      requestController?.signal.throwIfAborted();
       const optimizedAudio = audioBlob;
 
       // Dispatch before endpoint resolution (which defaults to OpenAI and would leak
@@ -4103,6 +4175,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         } catch (err) {
           throw classifyProxyFailure(err);
         }
+        requestController.signal.throwIfAborted();
         if (result?.error) {
           // Main serialises an unclassified network failure as its bare
           // message (net::ERR_*), so classify the rebuilt error here.
@@ -4135,6 +4208,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         const source = (await this.isReasoningAvailable())
           ? `${providerName}-reasoned`
           : providerName;
+        requestController.signal.throwIfAborted();
         return {
           success: true,
           text,
@@ -4181,6 +4255,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
 
       // Decoding can outlive cancellation and a newer recording's request.
       if (wasCancelled()) throw new DOMException("Transcription cancelled", "AbortError");
+      requestController.signal.throwIfAborted();
 
       const formData = new FormData();
       // Determine the correct file extension based on the blob type
@@ -4206,6 +4281,9 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
       }
 
       const endpoint = this.getTranscriptionEndpoint(route);
+      // OpenRouter drops `prompt` on this path (see dictionaryPromptCap), so the
+      // dictionary stays on the device there and nothing can echo it back.
+      const sendsDictionary = dictionaryReachesTranscriptionModel(endpoint);
 
       // gpt-transcribe takes the dictionary on its own keywords[] channel (see
       // dictionaryKeywords), highest priority first so the keyword cap only ever
@@ -4251,7 +4329,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
       const promptTruncated = (promptDictionary?.length ?? 0) < (uncutDictionary?.length ?? 0);
       // Echoes are classified against this exact string (see dictionaryPromptCap).
       const dictionaryPrompt = this.getWhisperPrompt(apiSettings, promptDictionary);
-      if (dictionaryPrompt && model !== "orukeet-v0.1.0") {
+      if (dictionaryPrompt && sendsDictionary && model !== "orukeet-v0.1.0") {
         if (promptTruncated) {
           logger.debug(
             "Custom dictionary prompt truncated",
@@ -4265,7 +4343,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         }
         formData.append("prompt", dictionaryPrompt);
       }
-      if (usesKeywords) {
+      if (usesKeywords && sendsDictionary) {
         for (const keyword of dictionaryKeywords(keywordDictionary)) {
           formData.append("keywords[]", keyword);
         }
@@ -4324,14 +4402,12 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
       // dictation keeps that setting (usually "openai") while posting to the
       // user's own server.
       const providerErrorContext = {
-        provider: route.provider === "groq" ? "Groq" : "OpenAI",
+        provider: getTranscriptionProvider(route.provider)?.name ?? route.provider,
         selfHosted: route.provider === "self-hosted" || route.provider === "custom",
         model: route.model ?? model,
         surface: "transcription",
       };
 
-      requestController = new AbortController();
-      this._activeTranscriptionAbortController = requestController;
       let response;
       try {
         response = await fetch(endpoint, {
@@ -4367,12 +4443,15 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
           },
           "transcription"
         );
-        throw providerHttpError({
-          ...providerErrorContext,
-          status: response.status,
-          body: errorText,
-          headers: response.headers,
-        });
+        throw Object.assign(
+          providerHttpError({
+            ...providerErrorContext,
+            status: response.status,
+            body: errorText,
+            headers: response.headers,
+          }),
+          batchTranscriptionHttpError(response.status, endpoint)
+        );
       }
 
       let result;
@@ -4427,9 +4506,13 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         );
       }
 
-      // Check for text - handle both empty string and missing field
-      if (result.text && result.text.trim().length > 0) {
+      requestController.signal.throwIfAborted();
+      // Check for text - handle both empty string and missing field. ElevenLabs
+      // Scribe answers silence with "[pause]" instead of an empty string.
+      const spokenText = result.text?.trim();
+      if (spokenText && spokenText !== "[pause]") {
         if (
+          sendsDictionary &&
           this.isDictionaryEcho(
             result.text,
             usesKeywords ? keywordDictionary : promptDictionary,
@@ -4441,7 +4524,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         timings.transcriptionProcessingDurationMs = Math.round(performance.now() - apiCallStart);
         const rawText = this.stripTrailingDictionaryEcho(
           result.text,
-          model === "orukeet-v0.1.0" ? null : sentDictionaryPrompt
+          model === "orukeet-v0.1.0" || !sendsDictionary ? null : sentDictionaryPrompt
         );
 
         const reasoningStart = performance.now();
@@ -4449,6 +4532,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         timings.reasoningProcessingDurationMs = Math.round(performance.now() - reasoningStart);
 
         const source = (await this.isReasoningAvailable()) ? "openai-reasoned" : "openai";
+        requestController.signal.throwIfAborted();
         logger.debug(
           "Transcription successful",
           {
@@ -4491,6 +4575,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         );
       }
     } catch (error) {
+      requestController?.signal.throwIfAborted();
       if (error.name === "AbortError" || isTranscriptionPolicyRefusal(error)) throw error;
       if (error.selectionEditFatal) {
         throw error;
@@ -4524,7 +4609,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
               wasCancelled
             );
             if (text) {
-              return { success: true, text, source: "local-fallback" };
+              return { success: true, text, rawText: result.text, source: "local-fallback" };
             }
           }
           throw error;
@@ -4546,6 +4631,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
       }
       throw error;
     } finally {
+      unsubscribePolicy?.();
       if (this._activeTranscriptionAbortController === requestController) {
         this._activeTranscriptionAbortController = null;
       }
@@ -4686,6 +4772,30 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
       await window.electronAPI?.finishActivationCapture?.(id, words);
     } catch {
       // The main-process pending capture fences completeness after write failure.
+    }
+  }
+
+  // The dashboard's first-200-words fact, by the activation capture's rule:
+  // the original words before cleanup, never an assistant command or a
+  // selection edit. Neither awaited nor allowed to throw, so it can't hold up
+  // or break the paste.
+  _recordDictationCompleted(result) {
+    try {
+      const words =
+        result?.success && !result.assistantConversation && !result.selectionEdit
+          ? countSpokenWords(result.rawText)
+          : 0;
+      if (words === 0 || !result.clientTranscriptionId) return;
+      void window.electronAPI
+        ?.recordDictationCompleted?.({
+          captureId: result.clientTranscriptionId,
+          words,
+          mode: resolveAnalyticsMode(getSettings(), this.lastAudioMetadata?.provider),
+          ...(result.analyticsOccurredAt ? { startedAt: result.analyticsOccurredAt } : {}),
+        })
+        .catch(() => {});
+    } catch {
+      // Measurement must never interrupt dictation.
     }
   }
 
@@ -5045,7 +5155,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
       agentName: getAgentName() || "",
       ...getCloudLlmDictionaryFields(settings),
       customPrompt: this.getCustomPrompt(),
-      ...(settings.toneStyleEnabled
+      ...(this.cleanupTakesTone(settings)
         ? resolveDictationToneStyle(settings.toneStyles, appCategory)
         : {}),
       language: this.getCleanupLanguage(settings) || undefined,
@@ -5079,10 +5189,10 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
               voiceAgentRequested: this.voiceAgentRequested,
               // Warmup runs while idle, so the socket is for an ordinary
               // dictation into the app the last start learned in time (Tone &
-              // Style). With no app known, a start mints no combined cleanup,
-              // so neither does warmup.
+              // Style). With no app known, a start whose cleanup takes a tone
+              // mints no combined cleanup, so neither does warmup.
               pipelineOptions:
-                settings.toneStyleEnabled && !this.lastToneAppCategory
+                this.cleanupTakesTone(settings) && !this.lastToneAppCategory
                   ? undefined
                   : this.getPipelineCleanupOptions(settings, {
                       voiceAgentRequested: false,
@@ -5529,17 +5639,17 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
       this.onStateChange?.({ isRecording: true, isProcessing: false, isStreaming: true });
       await this.beginMicRecovery(stream);
 
-      // A combined cleanup's prompt is fixed when its session is minted, so with
-      // Tone & Style on the start waits briefly for the app being dictated into
-      // before minting. Audio from the wait is held until the session has
-      // started: with no warm socket main has nowhere to buffer it, and a warm
-      // one minted for another app is replaced. An app not known by then (a
-      // Wayland AT-SPI target takes about a second) gets no combined cleanup:
-      // /api/reason cleans up in its tone at stop.
+      // A combined cleanup's prompt is fixed when its session is minted, so when
+      // the cleanup takes a tone the start waits briefly for the app being
+      // dictated into before minting. Audio from the wait is held until the
+      // session has started: with no warm socket main has nowhere to buffer it,
+      // and a warm one minted for another app is replaced. An app not known by
+      // then (a Wayland AT-SPI target takes about a second) gets no combined
+      // cleanup: /api/reason cleans up in its tone at stop.
       const pipelineSettings = getSettings();
       if (
         providerName === "orukeet" &&
-        pipelineSettings.toneStyleEnabled &&
+        this.cleanupTakesTone(pipelineSettings) &&
         this.getPipelineCleanupOptions(pipelineSettings)
       ) {
         heldFrames ??= [];
@@ -5556,7 +5666,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         return false;
       }
       this._activePipelineOptions =
-        pipelineSettings.toneStyleEnabled && !this.lastToneAppCategory
+        this.cleanupTakesTone(pipelineSettings) && !this.lastToneAppCategory
           ? undefined
           : this.getPipelineCleanupOptions(pipelineSettings, {
               appCategory: this.lastToneAppCategory,
@@ -6504,13 +6614,19 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         model: batchFallbackResult ? null : streamingSttModel || null,
       };
       if (wasCancelled()) return true;
-      await this._completeActivationCapture(delivery.activationCapture, {
+      const completion = {
         success: true,
         rawText: batchFallbackResult?.rawText ?? rawStreamingText,
         assistantConversation: this.pendingAssistantConversation,
         selectionEdit: this.pendingSelectionEdit,
-      });
+      };
+      await this._completeActivationCapture(delivery.activationCapture, completion);
       if (wasCancelled()) return true;
+      this._recordDictationCompleted({
+        ...completion,
+        clientTranscriptionId,
+        analyticsOccurredAt: resultAnalyticsOccurredAt,
+      });
       delivery.resultHandled = this.onTranscriptionComplete?.({
         success: true,
         text: finalText,
