@@ -1,8 +1,11 @@
-import { useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from "react";
+import { useState, useEffect, useId, useCallback, useMemo, useRef, type ReactNode } from "react";
+import { SARVAM_MODES } from "../utils/sarvam.js";
 import { useRegistryVersion } from "../hooks/useRegistryVersion";
 import { isAwaitingCatalog } from "../models/modelLifecycle.js";
 import { getRegistryData } from "../models/registryData.js";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
+import { useShallow } from "zustand/react/shallow";
 import { Button } from "./ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
 import { Download, Trash2, Cloud, Lock, X, Zap, Check, CircleAlert } from "./icons";
@@ -17,7 +20,7 @@ import { useModelDownload, type DownloadProgress } from "../hooks/useModelDownlo
 import {
   getDictationTranscriptionProviders,
   getTranscriptionProviders,
-  getBatchPickerTranscriptionProviders,
+  getUploadTranscriptionProviders,
   getMeetingStreamingTranscriptionProviders,
   TranscriptionProviderData,
   WHISPER_MODEL_INFO,
@@ -29,7 +32,13 @@ import {
   type ColorScheme,
   type ModelPickerStyles,
 } from "../utils/modelPickerStyles";
-import { useSettingsStore } from "../stores/settingsStore";
+import {
+  SARVAM_MODE_KEYS,
+  selectPolicyEffectiveSettings,
+  selectResolvedMeetingTranscription,
+  selectResolvedUploadTranscription,
+  useSettingsStore,
+} from "../stores/settingsStore";
 import {
   filterByokProviderOptionsByPolicy,
   isProviderAllowedByPolicy,
@@ -40,14 +49,18 @@ import {
   type TranscriptionPolicyContext,
 } from "../stores/policyRules";
 import { usePolicyStore } from "../stores/policyStore";
-import { usePolicySnapshot } from "../hooks/usePolicy";
+import { isByokTranscriptionModelAllowed } from "../services/managedTranscription";
+import {
+  useAssemblyAiDictationCleanup,
+  useByokTranscriptionModelAllowed,
+  usePolicySnapshot,
+} from "../hooks/usePolicy";
 import {
   LOCAL_ASR_ORGANIZATIONS,
   getASRModelOrganization,
   getSelectedASROrganization,
   usesParakeetManager,
 } from "../helpers/localASROrganization";
-import { STREAMING_ONLY_PROVIDERS } from "../helpers/transcriptionRoute";
 import { getRemoteProviderIcon } from "../utils/providerIcons";
 import { createExternalLinkHandler } from "../utils/externalLinks";
 import { API_ENDPOINTS, normalizeBaseUrl } from "../config/constants";
@@ -149,9 +162,11 @@ function LocalModelCard({
         <div className="shrink-0">
           {isDownloaded ? (
             <div
+              // Static glow like the cloud dot — an infinite pulse here burned
+              // idle GPU (#2521).
               className={`w-1.5 h-1.5 rounded-full ${
                 isSelected
-                  ? "bg-primary shadow-[0_0_6px_oklch(0.62_0.22_260/0.6)] animate-[pulse-glow_2s_ease-in-out_infinite]"
+                  ? "bg-primary shadow-[0_0_6px_oklch(0.62_0.22_260/0.6)]"
                   : "bg-success shadow-[0_0_4px_rgba(34,197,94,0.5)]"
               }`}
             />
@@ -284,15 +299,34 @@ const CLOUD_PROVIDER_TABS = [
   { id: "groq", name: "Groq" },
   { id: "xai", name: "xAI" },
   { id: "mistral", name: "Mistral" },
+  { id: "sarvam", name: "Sarvam AI" },
   { id: "gemini", name: "Gemini" },
   { id: "microsoft", name: "Microsoft AI" },
   { id: "corti", name: "Corti" },
   { id: "tinfoil", name: "Tinfoil" },
   { id: "deepgram", name: "Deepgram" },
   { id: "assemblyai", name: "AssemblyAI" },
+  { id: "elevenlabs", name: "ElevenLabs" },
   { id: "openrouter", name: "OpenRouter" },
   { id: "custom", name: "Custom" },
 ];
+
+const providerName = (id: string): string | undefined =>
+  CLOUD_PROVIDER_TABS.find((tab) => tab.id === id)?.name;
+
+// Only a model pick saves a browsed tab (on Custom, the first character of its
+// model name), so until then the line under it says which provider still runs.
+function browsedTabHint(t: TFunction, browsedId: string, inUseId: string): string | undefined {
+  if (browsedId === "custom") {
+    const current = providerName(inUseId);
+    return current ? t("transcription.browsedCustomHint", { current }) : undefined;
+  }
+  const provider = providerName(browsedId);
+  if (!provider) return undefined;
+  if (inUseId === "custom") return t("transcription.customInUseHint", { provider });
+  const current = providerName(inUseId);
+  return current ? t("transcription.browsedProviderHint", { current, provider }) : undefined;
+}
 
 interface ProviderCredentialField {
   key:
@@ -300,6 +334,7 @@ interface ProviderCredentialField {
     | "groqApiKey"
     | "xaiApiKey"
     | "mistralApiKey"
+    | "sarvamApiKey"
     | "geminiApiKey"
     | "cortiClientId"
     | "cortiClientSecret"
@@ -312,6 +347,7 @@ interface ProviderCredentialField {
     | "microsoftSpeechEndpoint"
     | "microsoftMeetingApiKey"
     | "microsoftMeetingEndpoint"
+    | "elevenlabsApiKey"
     | "openrouterApiKey";
   input: "secret" | "text" | "select";
   labelKey?: string;
@@ -336,6 +372,10 @@ const PROVIDER_CREDENTIALS: Record<
   xai: {
     consoleUrl: "https://console.x.ai",
     fields: [{ key: "xaiApiKey", input: "secret" }],
+  },
+  sarvam: {
+    consoleUrl: "https://indus.sarvam.ai/key-management",
+    fields: [{ key: "sarvamApiKey", input: "secret" }],
   },
   mistral: {
     consoleUrl: "https://console.mistral.ai/api-keys",
@@ -391,6 +431,10 @@ const PROVIDER_CREDENTIALS: Record<
         placeholder: "https://<resource>.cognitiveservices.azure.com",
       },
     ],
+  },
+  elevenlabs: {
+    consoleUrl: "https://elevenlabs.io/app/settings/api-keys",
+    fields: [{ key: "elevenlabsApiKey", input: "secret" }],
   },
   openrouter: {
     consoleUrl: "https://openrouter.ai/keys",
@@ -536,7 +580,12 @@ export default function TranscriptionModelPicker({
   const xaiApiKey = useSettingsStore((s) => s.xaiApiKey);
   const setXaiApiKey = useSettingsStore((s) => s.setXaiApiKey);
   const mistralApiKey = useSettingsStore((s) => s.mistralApiKey);
+  const sarvamApiKey = useSettingsStore((s) => s.sarvamApiKey);
   const setMistralApiKey = useSettingsStore((s) => s.setMistralApiKey);
+  const sarvamModeId = useId();
+  const sarvamMode = useSettingsStore((s) => s[SARVAM_MODE_KEYS[transcriptionContext]]);
+  const setSarvamMode = useSettingsStore((s) => s.setSarvamMode);
+  const setSarvamApiKey = useSettingsStore((s) => s.setSarvamApiKey);
   const geminiApiKey = useSettingsStore((s) => s.geminiApiKey);
   const setGeminiApiKey = useSettingsStore((s) => s.setGeminiApiKey);
   const cortiClientId = useSettingsStore((s) => s.cortiClientId);
@@ -561,6 +610,8 @@ export default function TranscriptionModelPicker({
   const microsoftMeetingEndpoint = useSettingsStore((s) => s.microsoftMeetingEndpoint);
   const setMicrosoftMeetingEndpoint = useSettingsStore((s) => s.setMicrosoftMeetingEndpoint);
   const setAssemblyaiApiKey = useSettingsStore((s) => s.setAssemblyaiApiKey);
+  const elevenlabsApiKey = useSettingsStore((s) => s.elevenlabsApiKey);
+  const setElevenlabsApiKey = useSettingsStore((s) => s.setElevenlabsApiKey);
   const openrouterApiKey = useSettingsStore((s) => s.openrouterApiKey);
   const setOpenrouterApiKey = useSettingsStore((s) => s.setOpenrouterApiKey);
   const customTranscriptionApiKey = useSettingsStore((s) => s.customTranscriptionApiKey);
@@ -671,21 +722,20 @@ export default function TranscriptionModelPicker({
   const colorScheme: ColorScheme = variant === "settings" ? "purple" : "blue";
   const styles = useMemo(() => MODEL_PICKER_COLORS[colorScheme], [colorScheme]);
   const policyState = usePolicySnapshot();
+  const assemblyAiCleanup = useAssemblyAiDictationCleanup();
+  const cleanupEnabled = useSettingsStore((state) => state.useCleanupModel);
+  const modelAllowed = useByokTranscriptionModelAllowed(policyState);
   const providerAllowed = useCallback(
     (providerId: string) => isProviderAllowedByPolicy(policyState, "transcription", providerId),
     [policyState]
   );
   // streamingOnly is Note Recording's picker, so it offers the streaming
   // providers note recording can actually run — not every streaming provider.
-  // Upload is always http-batch, and the realtime-only providers have no batch
-  // route at all (transcriptionRoute fails them closed), so they are hidden there.
-  // Upload is also the only screen that offers upload-only models.
+  // Upload is the only screen that offers upload-only models.
   const availableCloudProviders = useMemo(() => {
     if (streamingOnly) return getMeetingStreamingTranscriptionProviders();
     if (transcriptionContext !== "upload") return getDictationTranscriptionProviders();
-    return getBatchPickerTranscriptionProviders().filter(
-      (provider) => !STREAMING_ONLY_PROVIDERS.has(provider.id)
-    );
+    return getUploadTranscriptionProviders();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the catalog changes in place; its version is the signal
   }, [streamingOnly, transcriptionContext, registryVersion]);
   const cloudProviders = useMemo(
@@ -804,6 +854,31 @@ export default function TranscriptionModelPicker({
     return queuedLoad;
   }, []);
 
+  // What runs for this tab: a blank Note Recording or Upload provider runs on the dictation
+  // one, and a managed policy runs an allowed provider in place of one it refuses.
+  const cloudSelectionInUse = useSettingsStore(
+    useShallow((settings) => {
+      const effective = selectPolicyEffectiveSettings(settings, policyState);
+      const resolved =
+        transcriptionContext === "meeting"
+          ? selectResolvedMeetingTranscription(effective)
+          : transcriptionContext === "upload"
+            ? selectResolvedUploadTranscription(effective)
+            : effective;
+      return {
+        provider: resolved.cloudTranscriptionProvider,
+        model: resolved.cloudTranscriptionModel,
+      };
+    })
+  );
+  const providerInUse = cloudSelectionInUse.provider;
+  // A blank Note Recording or Upload provider is no choice of its own: the tab shows what runs.
+  const inheritsCloudSelection = !selectedCloudProvider && transcriptionContext !== "dictation";
+  const committedCloudProvider = inheritsCloudSelection ? providerInUse : selectedCloudProvider;
+  const committedCloudModel = inheritsCloudSelection
+    ? cloudSelectionInUse.model
+    : selectedCloudModel;
+
   const effectiveCloudSelection = useMemo(() => {
     // Every provider's URL counts as known, including policy-blocked ones and
     // the ones this scope does not offer: otherwise such a provider's stored URL
@@ -825,37 +900,57 @@ export default function TranscriptionModelPicker({
     // known model this scope filters out is still reconciled.
     if (
       !browsedCloudProvider &&
-      cloudProviders.some((provider) => provider.id === selectedCloudProvider) &&
-      isAwaitingCatalog("transcriptionProviders", selectedCloudModel)
+      cloudProviders.some((provider) => provider.id === committedCloudProvider) &&
+      isAwaitingCatalog("transcriptionProviders", committedCloudModel)
     ) {
-      return { provider: selectedCloudProvider, model: selectedCloudModel };
+      return { provider: committedCloudProvider, model: committedCloudModel };
     }
     return (
       reconcileCloudProviderSelection({
-        selectedProvider: browsedCloudProvider ?? selectedCloudProvider,
-        selectedModel: selectedCloudModel,
+        selectedProvider: browsedCloudProvider ?? committedCloudProvider,
+        selectedModel: committedCloudModel,
         allowedProviders: cloudProviders,
         customAllowed: !streamingOnly && providerAllowed("custom"),
         hasCustomUrl,
       }) ?? {
-        provider: browsedCloudProvider ?? selectedCloudProvider,
-        model: selectedCloudModel,
+        provider: browsedCloudProvider ?? committedCloudProvider,
+        model: committedCloudModel,
       }
     );
   }, [
     cloudProviders,
     cloudTranscriptionBaseUrl,
     browsedCloudProvider,
-    selectedCloudProvider,
-    selectedCloudModel,
+    committedCloudProvider,
+    committedCloudModel,
     providerAllowed,
     streamingOnly,
   ]);
   const displayedCloudProvider = effectiveCloudSelection.provider;
   const displayedCloudModel = effectiveCloudSelection.model;
+  // A tab that is only being browsed, or stands in for a provider this tab can't use, has
+  // no model of this panel's: the key alone is checked.
+  const panelModel = committedCloudProvider === displayedCloudProvider ? displayedCloudModel : "";
+
+  // Only dictation saves its corrected pair. Settings mounts the Note Recording and Upload
+  // pickers beside it, so a correction there rewrote a tab nobody opened (#3100): a blank
+  // provider there runs on dictation's, and one the tab can't use is named, not replaced.
+  const savesCorrectedSelection = transcriptionContext === "dictation";
+  const unavailableProvider =
+    !savesCorrectedSelection &&
+    !browsedCloudProvider &&
+    committedCloudProvider &&
+    committedCloudProvider !== displayedCloudProvider
+      ? committedCloudProvider === "custom"
+        ? t("transcription.customProvider")
+        : committedCloudProvider === "openwhispr"
+          ? t("settingsPage.transcription.modes.openwhispr")
+          : (providerName(committedCloudProvider) ?? committedCloudProvider)
+      : undefined;
 
   useEffect(() => {
     if (
+      !savesCorrectedSelection ||
       effectiveLocal ||
       browsedCloudProvider ||
       !shouldPersistProviderFallback(policyState, isSignedIn) ||
@@ -878,6 +973,7 @@ export default function TranscriptionModelPicker({
     onCloudModelSelect,
     onCloudProviderSelect,
     policyState,
+    savesCorrectedSelection,
     selectedCloudModel,
     selectedCloudProvider,
   ]);
@@ -1163,6 +1259,11 @@ export default function TranscriptionModelPicker({
 
   const handleCloudModelSelect = useCallback(
     (modelId: string) => {
+      if (
+        displayedCloudProvider !== "custom" &&
+        !isByokTranscriptionModelAllowed(displayedCloudProvider, modelId)
+      )
+        return;
       if (displayedCloudProvider !== selectedCloudProvider) {
         switchCloudTranscriptionProvider(transcriptionContext, displayedCloudProvider);
       }
@@ -1276,6 +1377,7 @@ export default function TranscriptionModelPicker({
     groqApiKey: keyDraft.value("groqApiKey", groqApiKey),
     xaiApiKey: keyDraft.value("xaiApiKey", xaiApiKey),
     mistralApiKey: keyDraft.value("mistralApiKey", mistralApiKey),
+    sarvamApiKey: keyDraft.value("sarvamApiKey", sarvamApiKey),
     geminiApiKey: keyDraft.value("geminiApiKey", geminiApiKey),
     cortiClientId: keyDraft.value("cortiClientId", cortiClientId),
     cortiClientSecret: keyDraft.value("cortiClientSecret", cortiClientSecret),
@@ -1288,6 +1390,7 @@ export default function TranscriptionModelPicker({
     microsoftSpeechEndpoint: keyDraft.value("microsoftSpeechEndpoint", microsoftSpeechEndpoint),
     microsoftMeetingApiKey: keyDraft.value("microsoftMeetingApiKey", microsoftMeetingApiKey),
     microsoftMeetingEndpoint: keyDraft.value("microsoftMeetingEndpoint", microsoftMeetingEndpoint),
+    elevenlabsApiKey: keyDraft.value("elevenlabsApiKey", elevenlabsApiKey),
     openrouterApiKey: keyDraft.value("openrouterApiKey", openrouterApiKey),
   };
   const customKey = keyDraft.value("customTranscriptionApiKey", customTranscriptionApiKey);
@@ -1296,6 +1399,7 @@ export default function TranscriptionModelPicker({
     groqApiKey: setGroqApiKey,
     xaiApiKey: setXaiApiKey,
     mistralApiKey: setMistralApiKey,
+    sarvamApiKey: setSarvamApiKey,
     geminiApiKey: setGeminiApiKey,
     cortiClientId: setCortiClientId,
     cortiClientSecret: setCortiClientSecret,
@@ -1308,14 +1412,17 @@ export default function TranscriptionModelPicker({
     microsoftSpeechEndpoint: setMicrosoftSpeechEndpoint,
     microsoftMeetingApiKey: setMicrosoftMeetingApiKey,
     microsoftMeetingEndpoint: setMicrosoftMeetingEndpoint,
+    elevenlabsApiKey: setElevenlabsApiKey,
     openrouterApiKey: setOpenrouterApiKey,
   };
 
   const endpointHold = useFocusHold();
   const editing = useFocusHold();
   const visible = usePanelVisible();
-  // A tab that is only being browsed has no model of this panel's: the key alone is checked.
-  const panelModel = selectedCloudProvider === displayedCloudProvider ? displayedCloudModel : "";
+  const browsedHint =
+    browsedCloudProvider && displayedCloudProvider !== providerInUse
+      ? browsedTabHint(t, displayedCloudProvider, providerInUse)
+      : undefined;
   const isCustom = displayedCloudProvider === "custom";
   const isCorti = displayedCloudProvider === "corti";
   const isMicrosoft = displayedCloudProvider === "microsoft";
@@ -1444,25 +1551,27 @@ export default function TranscriptionModelPicker({
   const cloudModelOptions = useMemo(() => {
     if (!currentCloudProvider) return [];
     const providerIcon = getRemoteProviderIcon(displayedCloudProvider);
-    return currentCloudProvider.models.map((m) => {
-      // OpenRouter brokers other vendors' models, so the id's prefix
-      // ("openai/…", "google/…") names the model better than OpenRouter's own
-      // mark. Vendors we have no icon for keep it, rather than showing none.
-      const slash = displayedCloudProvider === "openrouter" ? m.id.indexOf("/") : -1;
-      const vendorIcon = slash > 0 ? getRemoteProviderIcon(m.id.slice(0, slash)) : null;
-      const { icon, invertInDark } = vendorIcon?.icon ? vendorIcon : providerIcon;
-      return {
-        value: m.id,
-        label: m.name,
-        description: m.descriptionKey
-          ? t(m.descriptionKey, { defaultValue: m.description })
-          : m.description,
-        icon,
-        invertInDark,
-        legacy: m.legacy,
-      };
-    });
-  }, [currentCloudProvider, displayedCloudProvider, t]);
+    return currentCloudProvider.models
+      .filter((model) => modelAllowed(displayedCloudProvider, model.id))
+      .map((m) => {
+        // OpenRouter brokers other vendors' models, so the id's prefix
+        // ("openai/…", "google/…") names the model better than OpenRouter's own
+        // mark. Vendors we have no icon for keep it, rather than showing none.
+        const slash = displayedCloudProvider === "openrouter" ? m.id.indexOf("/") : -1;
+        const vendorIcon = slash > 0 ? getRemoteProviderIcon(m.id.slice(0, slash)) : null;
+        const { icon, invertInDark } = vendorIcon?.icon ? vendorIcon : providerIcon;
+        return {
+          value: m.id,
+          label: m.name,
+          description: m.descriptionKey
+            ? t(m.descriptionKey, { defaultValue: m.description })
+            : m.description,
+          icon,
+          invertInDark,
+          legacy: m.legacy,
+        };
+      });
+  }, [currentCloudProvider, displayedCloudProvider, modelAllowed, t]);
 
   const progressDisplay = useMemo(() => {
     if (!effectiveLocal) return null;
@@ -1672,8 +1781,14 @@ export default function TranscriptionModelPicker({
             />
           )}
 
+          {unavailableProvider && (
+            <p role="status" className="text-xs text-muted-foreground">
+              {t("transcription.providerUnavailable", { provider: unavailableProvider })}
+            </p>
+          )}
+
           {providerAllowed(displayedCloudProvider) && (
-            <div>
+            <div className="space-y-2">
               {displayedCloudProvider === "custom" ? (
                 <div className="space-y-2" onFocus={editing.onFocus} onBlur={editing.onBlur}>
                   <div className="space-y-1.5">
@@ -1802,15 +1917,36 @@ export default function TranscriptionModelPicker({
                     );
                   })}
 
+                  {displayedCloudProvider === "sarvam" && (
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-foreground" htmlFor={sarvamModeId}>
+                        {t("transcription.sarvam.outputMode")}
+                      </label>
+                      <Select
+                        value={sarvamMode}
+                        onValueChange={(mode) => setSarvamMode(mode, transcriptionContext)}
+                      >
+                        <SelectTrigger className="h-8 text-sm" id={sarvamModeId}>
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {SARVAM_MODES.map((mode) => (
+                            <SelectItem key={mode} value={mode}>
+                              {t(`transcription.sarvam.${mode}`)}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
+
                   <div className="space-y-1.5">
                     <label className="text-xs font-medium text-foreground">
                       {t("common.model")}
                     </label>
                     <ModelCardList
                       models={cloudModelOptions}
-                      selectedModel={
-                        selectedCloudProvider === displayedCloudProvider ? displayedCloudModel : ""
-                      }
+                      selectedModel={panelModel}
                       onModelSelect={handleCloudModelSelect}
                       colorScheme="purple"
                     />
@@ -1833,9 +1969,27 @@ export default function TranscriptionModelPicker({
                         </a>
                       </p>
                     )}
+                    {displayedCloudProvider === "elevenlabs" &&
+                      transcriptionContext !== "upload" && (
+                        <p className="text-xs text-muted-foreground/70">
+                          {t("transcription.elevenlabs.keytermsNote")}
+                        </p>
+                      )}
                   </div>
                 </div>
               )}
+              {transcriptionContext === "dictation" &&
+                assemblyAiCleanup &&
+                displayedCloudProvider === "assemblyai" && (
+                  <p className="text-xs text-muted-foreground">
+                    {t(
+                      cleanupEnabled
+                        ? "settingsPage.aiModels.assemblyAiCleanup.pickerOn"
+                        : "settingsPage.aiModels.assemblyAiCleanup.pickerOff"
+                    )}
+                  </p>
+                )}
+              {browsedHint && <p className="text-xs text-muted-foreground">{browsedHint}</p>}
             </div>
           )}
         </>

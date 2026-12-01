@@ -6,10 +6,11 @@ import {
 import { isCloudCleanupMode, getSettings } from "../stores/settingsStore";
 import { isSelectableTinfoilModel } from "../config/retiredCloudModelPolicy.js";
 import { getCloudModelProviders, setTinfoilModelOverlay } from "./cloudModelCatalog";
-import { isUploadOnlyTranscriptionModel } from "./appTranscriptionProviders.js";
+import { transcriptionModelsForContext } from "./appTranscriptionProviders.js";
 import { pickDefaultModelId } from "./providerDefaultModel";
 import { filterMeetingStreamingProviders } from "../helpers/meetingTranscriptionRouting";
 import { MEETING_ONLY_MODEL_IDS } from "./forkProviders";
+import { STREAMING_ONLY_PROVIDERS } from "../helpers/transcriptionRoute";
 import type { InferenceMode } from "../types/electron";
 
 export interface ModelDefinition {
@@ -69,6 +70,8 @@ export interface CloudModelDefinition {
   reasoningEffort?: ReasoningEffortCapability;
   /** Lowest thinking setting the model accepts; the registry's data form of the table in gemini.ts. */
   thinkingFloor?: { level: "minimal" | "low" } | { budget: number };
+  /** Anthropic's `thinking` value that turns thinking off, for a model that thinks unasked. */
+  thinkingOff?: { type: "disabled" | "between_tools" };
   legacy?: boolean;
 }
 
@@ -455,31 +458,38 @@ export function getTranscriptionProviders(): TranscriptionProviderData[] {
   return modelRegistry.getTranscriptionProviders();
 }
 
-// The providers the upload picker lists: every batch model, without meeting-only ones.
-export function getBatchPickerTranscriptionProviders(): TranscriptionProviderData[] {
-  return getTranscriptionProviders().map((provider) =>
-    provider.models.some((model) => MEETING_ONLY_MODEL_IDS.has(model.id))
-      ? { ...provider, models: provider.models.filter((m) => !MEETING_ONLY_MODEL_IDS.has(m.id)) }
-      : provider
-  );
-}
-
 export function getStreamingTranscriptionProviders(): TranscriptionProviderData[] {
   return modelRegistry
     .getTranscriptionProviders()
-    .map((p) => ({ ...p, models: p.models.filter((m) => m.streaming) }))
+    .map((p) => ({ ...p, models: transcriptionModelsForContext(p.id, p.models, "meeting") }))
     .filter((p) => p.models.length > 0);
 }
 
 // Dictation's list (the Settings picker's and onboarding's): Upload is the
-// only screen that offers upload-only models.
+// only screen that offers upload-only models, and Note Recording the only one
+// that offers its realtime-only models.
 export function getDictationTranscriptionProviders(): TranscriptionProviderData[] {
   return modelRegistry.getTranscriptionProviders().map((p) => ({
     ...p,
-    models: p.models.filter(
-      (m) => !isUploadOnlyTranscriptionModel(p.id, m.id) && !MEETING_ONLY_MODEL_IDS.has(m.id)
+    models: transcriptionModelsForContext(p.id, p.models, "dictation").filter(
+      (m) => !MEETING_ONLY_MODEL_IDS.has(m.id)
     ),
   }));
+}
+
+// Audio Upload's list: every batch model, upload-only ones included. Upload is
+// always http-batch, and the realtime-only providers have no batch route at all
+// (transcriptionRoute fails them closed), so they are left out.
+export function getUploadTranscriptionProviders(): TranscriptionProviderData[] {
+  return modelRegistry
+    .getTranscriptionProviders()
+    .filter((p) => !STREAMING_ONLY_PROVIDERS.has(p.id))
+    .map((p) => ({
+      ...p,
+      models: transcriptionModelsForContext(p.id, p.models, "upload").filter(
+        (m) => !MEETING_ONLY_MODEL_IDS.has(m.id)
+      ),
+    }));
 }
 
 // Streaming providers note recording can actually run (see
