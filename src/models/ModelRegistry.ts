@@ -6,6 +6,7 @@ import {
 import { isCloudCleanupMode, getSettings } from "../stores/settingsStore";
 import { isSelectableTinfoilModel } from "../config/retiredCloudModelPolicy.js";
 import { getCloudModelProviders, setTinfoilModelOverlay } from "./cloudModelCatalog";
+import { isUploadOnlyTranscriptionModel } from "./appTranscriptionProviders.js";
 import { pickDefaultModelId } from "./providerDefaultModel";
 import { filterMeetingStreamingProviders } from "../helpers/meetingTranscriptionRouting";
 import { MEETING_ONLY_MODEL_IDS } from "./forkProviders";
@@ -454,7 +455,7 @@ export function getTranscriptionProviders(): TranscriptionProviderData[] {
   return modelRegistry.getTranscriptionProviders();
 }
 
-// The providers a dictation, upload or onboarding picker lists.
+// The providers the upload picker lists: every batch model, without meeting-only ones.
 export function getBatchPickerTranscriptionProviders(): TranscriptionProviderData[] {
   return getTranscriptionProviders().map((provider) =>
     provider.models.some((model) => MEETING_ONLY_MODEL_IDS.has(model.id))
@@ -468,6 +469,17 @@ export function getStreamingTranscriptionProviders(): TranscriptionProviderData[
     .getTranscriptionProviders()
     .map((p) => ({ ...p, models: p.models.filter((m) => m.streaming) }))
     .filter((p) => p.models.length > 0);
+}
+
+// Dictation's list (the Settings picker's and onboarding's): Upload is the
+// only screen that offers upload-only models.
+export function getDictationTranscriptionProviders(): TranscriptionProviderData[] {
+  return modelRegistry.getTranscriptionProviders().map((p) => ({
+    ...p,
+    models: p.models.filter(
+      (m) => !isUploadOnlyTranscriptionModel(p.id, m.id) && !MEETING_ONLY_MODEL_IDS.has(m.id)
+    ),
+  }));
 }
 
 // Streaming providers note recording can actually run (see
@@ -518,9 +530,13 @@ export function getCloudModel(
     if (model) return model;
   }
   // OpenRouter ids carry a vendor prefix (google/gemini-3.5-flash-lite) that the
-  // registry stores without, so retry on the upstream id.
+  // registry stores without, so retry on the upstream id. Its Claude versions
+  // also use dots (claude-haiku-5.5) where Anthropic's own ids use dashes.
   if (providerId === "openrouter" && modelId.includes("/")) {
-    return getCloudModel(modelId.slice(modelId.lastIndexOf("/") + 1));
+    const upstream = modelId.slice(modelId.lastIndexOf("/") + 1);
+    return getCloudModel(
+      modelId.startsWith("anthropic/") ? upstream.replaceAll(".", "-") : upstream
+    );
   }
   return undefined;
 }

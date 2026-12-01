@@ -27,7 +27,7 @@ import {
   isProviderAllowedByPolicy,
 } from "../../stores/policyRules";
 import {
-  getBatchPickerTranscriptionProviders,
+  getDictationTranscriptionProviders,
   modelRegistry,
   type CloudProviderData,
   type TranscriptionProviderData,
@@ -246,7 +246,7 @@ export function ByokProviderStep({
   const providers = useMemo(
     () =>
       filterByokProviderOptionsByPolicy<HostedProvider>(
-        assistant ? modelRegistry.getCloudProviders() : getBatchPickerTranscriptionProviders(),
+        assistant ? modelRegistry.getCloudProviders() : getDictationTranscriptionProviders(),
         scope,
         policy
       ),
