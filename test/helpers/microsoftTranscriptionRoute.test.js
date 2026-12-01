@@ -26,12 +26,14 @@ test("a downloaded catalog keeps the overlay, and an upstream entry with the sam
   assert.equal(untouched.transcriptionProviders[0].name, "Upstream");
 });
 
-test("every offered MAI model survives the resolver and unknown ones fall back to MAI-Transcribe-2", async () => {
+test("batch MAI models survive the resolver, the streaming one and unknown ones fall back to MAI-Transcribe-2", async () => {
   const { resolveByokModel } = await loadRoute();
   const { FORK_TRANSCRIPTION_PROVIDERS } = await loadFork();
   const provider = FORK_TRANSCRIPTION_PROVIDERS.find((p) => p.id === "microsoft");
+  // A file is never transcribed by the streaming model: it takes the batch model.
   for (const model of provider.models) {
-    assert.equal(resolveByokModel("microsoft", model.id), model.id);
+    const expected = model.streaming ? provider.batchModel : model.id;
+    assert.equal(resolveByokModel("microsoft", model.id), expected);
   }
   assert.equal(resolveByokModel("microsoft", "gpt-transcribe"), "MAI-Transcribe-2");
   assert.equal(resolveByokModel("microsoft", ""), "MAI-Transcribe-2");
